@@ -211,6 +211,21 @@ def compute_value_diversity(data):
     )
 
 
+def compute_explained_variance(data, value_target_key="value_target_critic"):
+    """Critic explained variance: 1 - Var(target - value) / Var(target).
+    Bounded above by 1; values near 1 mean the critic explains the returns well, 0 means no better than mean.
+    Negative values are possible when the critic is worse than predicting the mean of returns.
+    """
+    if value_target_key not in data.keys(include_nested=True):
+        return {}
+    targets = data[value_target_key].squeeze(-1)
+    values = data["state_value"].squeeze(-1)
+    var_target = targets.var()
+    if var_target.item() < 1e-8:
+        return {"critic/explained_variance": torch.tensor(float("nan"), device=targets.device)}
+    return {"critic/explained_variance": 1.0 - (targets - values).var() / var_target}
+
+
 def compute_policy_diversity(data, policy_module, compute_histograms=False):
     """Computes the variance across action distributions."""
     dist = policy_module.build_dist_from_params(data)

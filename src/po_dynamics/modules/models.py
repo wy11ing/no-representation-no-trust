@@ -15,6 +15,11 @@ from torchrl.modules.models.utils import SquashDims
 
 from po_dynamics.modules.env import OBS_KEY
 
+# Norm layers must not be recorded as preactivations. They are inserted after each linear
+# layer (when LayerNorm is enabled), so without this exclusion the recorded preactivation
+# count would double per block and the dead-neuron / rank metrics would break.
+_NORM_CLASSES = (nn.LayerNorm, nn.BatchNorm1d, nn.BatchNorm2d, nn.GroupNorm, nn.InstanceNorm1d)
+
 
 def forward_record_preactivations(module, x, activation_class):
     """Forward pass that records all preactivations recursively (if sequential inside sequential)
@@ -41,7 +46,11 @@ def forward_record_preactivations(module, x, activation_class):
             all_preactivations.extend(preactivations)
     else:
         x = module(x)
-        if not (isinstance(module, activation_class) or isinstance(module, SquashDims)):
+        if not (
+            isinstance(module, activation_class)
+            or isinstance(module, SquashDims)
+            or isinstance(module, _NORM_CLASSES)
+        ):
             all_preactivations.append(x)
     return x, all_preactivations
 
@@ -67,6 +76,18 @@ def build_features_module(
     model_config, device, suffix="", pre_feature_layers=None
 ) -> tuple[TensorDictModule, list[nn.Module]]:
     """Returns a lazy sequential module representing the feature layers"""
+    # LayerNorm config. Two supported sources, in order of preference:
+    #   (1) New API (Pyatko et al. recipe): model_config.layer_norm (bool)
+    #       and model_config.layer_norm_learnable (bool, default True).
+    #       Set the same value on both actor and critic via the env config's
+    #       top-level models.layer_norm interpolation.
+    #   (2) Legacy: model_config.linear_layers.norm == "LayerNorm" (per-network).
+    use_layernorm = (
+        getattr(model_config, "layer_norm", False)
+        or getattr(model_config.linear_layers, "norm", None) == "LayerNorm"
+    )
+    layer_norm_learnable = getattr(model_config, "layer_norm_learnable", True)
+    layer_size = model_config.linear_layers.layer_size
     if pre_feature_layers is None:
         pre_feature_layers = []
         if model_config.conv_layers.num_layers > 0:
@@ -79,16 +100,26 @@ def build_features_module(
                     device=device,
                 )
             )
-        pre_feature_layers.append(
-            MLP(
-                num_cells=model_config.linear_layers.layer_size,
-                depth=model_config.linear_layers.num_layers - 1,
-                out_features=model_config.linear_layers.layer_size,
-                activation_class=getattr(nn, model_config.activation),
-                activate_last_layer=False,
-                device=device,
-            )
+        mlp_kwargs = dict(
+            num_cells=layer_size,
+            depth=model_config.linear_layers.num_layers - 1,
+            out_features=layer_size,
+            activation_class=getattr(nn, model_config.activation),
+            activate_last_layer=False,
+            device=device,
         )
+        if use_layernorm:
+            norm_kwargs = {"normalized_shape": [layer_size]}
+            if not layer_norm_learnable:
+                norm_kwargs["elementwise_affine"] = False
+            mlp_kwargs["norm_class"] = nn.LayerNorm
+            mlp_kwargs["norm_kwargs"] = norm_kwargs
+        pre_feature_layers.append(MLP(**mlp_kwargs))
+        if use_layernorm:
+            # Normalize the feature trunk output too, so the features activation sees a unit-variance input.
+            pre_feature_layers.append(
+                nn.LayerNorm(layer_size, elementwise_affine=layer_norm_learnable, device=device)
+            )
     feature_preactivation = TensorDictModule(
         SequentialRecordPreactivationsRecursive(*pre_feature_layers, activation_class=model_config.activation),
         in_keys=[OBS_KEY],

@@ -428,6 +428,7 @@ def main(config: DictConfig) -> None:
                         ),
                         **metrics.compute_policy_diversity(data, policy_module),
                         **metrics.compute_value_diversity(data),
+                        **metrics.compute_explained_variance(data),
                     },
                     "start/",
                 )
@@ -534,7 +535,8 @@ def main(config: DictConfig) -> None:
 
                 # Update parameters.
                 optimizer_policy.step()
-                optimizer_value.step()
+                if epoch_idx < config.optim.value.num_epochs:
+                    optimizer_value.step()
 
                 if minibatch_logger.log_this_round:
                     minibatch_logs.update_with_prefix(
@@ -618,7 +620,7 @@ def main(config: DictConfig) -> None:
         if batch_logger.log_this_round:
             with torch.no_grad():
                 # Recompute features, state values and policy to see the effects at the end of the batch.
-                end_data = data.select(OBS_KEY)
+                end_data = data.select(OBS_KEY, "value_target_critic")
                 if config.device.training == config.device.collector_storage:
                     value_module(end_data)
                     policy_module.get_dist(end_data)
@@ -674,6 +676,7 @@ def main(config: DictConfig) -> None:
                             ),
                             **metrics.compute_policy_diversity(end_data, policy_module),
                             **metrics.compute_value_diversity(end_data),
+                            **metrics.compute_explained_variance(end_data),
                             **compute_kl_batch(data, end_data, policy_module),
                             "losses_policy_batch_": losses_policy_batch,
                             "losses_value_batch_": losses_value_batch,

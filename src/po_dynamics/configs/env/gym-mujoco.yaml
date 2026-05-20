@@ -30,6 +30,11 @@ collector:
 models:
   share_features: False
   activation: Tanh
+  # LayerNorm switches, applied to BOTH actor and critic (Pyatko et al. recipe).
+  # layer_norm=False keeps the baseline behavior.
+  # layer_norm_learnable=False switches LN to LN-NS (gamma fixed to 1, beta to 0).
+  layer_norm: False
+  layer_norm_learnable: True
   conv_layers:
     num_layers: 0
     num_filters: [ ]  # List of filter sizes.
@@ -40,6 +45,8 @@ models:
     layer_size: 64
   actor:
     activation: ${models.activation}
+    layer_norm: ${models.layer_norm}
+    layer_norm_learnable: ${models.layer_norm_learnable}
     conv_layers:
       num_layers: ${models.conv_layers.num_layers}
       num_filters: ${models.conv_layers.num_filters}
@@ -50,6 +57,8 @@ models:
       layer_size: ${models.linear_layers.layer_size}
   critic:
     activation: ${models.activation}
+    layer_norm: ${models.layer_norm}
+    layer_norm_learnable: ${models.layer_norm_learnable}
     conv_layers:
         num_layers: ${models.conv_layers.num_layers}
         num_filters: ${models.conv_layers.num_filters}

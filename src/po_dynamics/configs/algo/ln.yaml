@@ -1,0 +1,15 @@
+# @package _global_
+
+# LN: LayerNorm on BOTH actor and critic, with learnable affine parameters (gamma, beta).
+# Architecture-only modification on top of the PPO-clip baseline, following
+# Pyatko et al. (EWRL 2025).
+
+defaults:
+  - ppo-clip
+  - _self_
+
+algo: ln
+
+models:
+  layer_norm: True
+  layer_norm_learnable: True

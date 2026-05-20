@@ -1,11 +1,19 @@
 import logging
+import os
 import time
 import warnings
 from collections import defaultdict
+from contextlib import nullcontext
 from pathlib import Path
 
 import hydra
 import numpy as np
+
+if not hasattr(np, "float_"):
+    np.float_ = np.float64
+if not hasattr(np, "complex_"):
+    np.complex_ = np.complex128
+
 import torch
 import wandb
 from matplotlib import pyplot as plt
@@ -36,6 +44,43 @@ logger = logging.getLogger(__name__)
 utils.config.register_resolvers()
 
 
+def build_target_estimator(estimator_config: DictConfig, value_target_key: str, advantage_key: str):
+    estimator_type = estimator_config.type
+    if estimator_type == "gae":
+        estimator = GAE(gamma=estimator_config.gamma, lmbda=estimator_config.lmbda, value_network=None)
+        estimator.set_keys(value_target=value_target_key, advantage=advantage_key)
+        return estimator
+    if estimator_type == "oracle_mc":
+        return None
+    raise ValueError(f"Unknown target estimator type: {estimator_type}")
+
+
+def compute_oracle_mc_returns(batches, gamma: float):
+    rewards = batches.get(("next", "reward"))
+    done = batches.get(("next", "done")).float()
+    returns = torch.zeros_like(rewards)
+    running_return = torch.zeros_like(rewards[:, -1])
+
+    for timestep in reversed(range(rewards.shape[1])):
+        running_return = rewards[:, timestep] + gamma * running_return * (1.0 - done[:, timestep])
+        returns[:, timestep] = running_return
+
+    return returns
+
+
+def configure_runtime(config: DictConfig):
+    """Apply process-wide runtime settings before env workers are spawned."""
+    num_threads = config.runtime.get("torch_num_threads", None)
+    if num_threads is not None:
+        os.environ.setdefault("OMP_NUM_THREADS", str(num_threads))
+        os.environ.setdefault("MKL_NUM_THREADS", str(num_threads))
+        torch.set_num_threads(num_threads)
+
+    num_interop_threads = config.runtime.get("torch_num_interop_threads", None)
+    if num_interop_threads is not None:
+        torch.set_num_interop_threads(num_interop_threads)
+
+
 @hydra.main(version_base=None, config_path="configs", config_name="solve")
 def main(config: DictConfig) -> None:
     Path("config/").mkdir()
@@ -43,6 +88,7 @@ def main(config: DictConfig) -> None:
     with omegaconf.open_dict(config):
         fix_and_augment_config(config)
     OmegaConf.resolve(config)
+    configure_runtime(config)
     OmegaConf.save(config, "config/config_resolved.yaml")
 
     config_anonymized = OmegaConf.to_container(config)
@@ -127,12 +173,18 @@ def main(config: DictConfig) -> None:
 
     # Build target estimators.
     # One estimator is used in the loss of the value function.
-    target_estimator_critic = GAE(**config.target_estimator_kwargs.critic, value_network=None)
-    target_estimator_critic.set_keys(value_target="value_target_critic", advantage="advantage_critic")
+    target_estimator_critic = build_target_estimator(
+        config.target_estimator_kwargs.critic,
+        value_target_key="value_target_critic",
+        advantage_key="advantage_critic",
+    )
     logger.debug(f"Critic target module: {target_estimator_critic}")
     # And one estimator is used in the loss of the policy.
-    target_estimator_actor = GAE(**config.target_estimator_kwargs.actor, value_network=None)
-    target_estimator_actor.set_keys(value_target="value_target_actor", advantage="advantage_actor")
+    target_estimator_actor = build_target_estimator(
+        config.target_estimator_kwargs.actor,
+        value_target_key="value_target_actor",
+        advantage_key="advantage_actor",
+    )
     logger.debug(f"Actor target module: {target_estimator_actor}")
 
     # Losses
@@ -307,8 +359,24 @@ def main(config: DictConfig) -> None:
                     torch.bernoulli(torch.full(batches.shape, 0.1)).unsqueeze(-1).to(config.device.training)
                 )  # 0.1 probability of keeping
 
-            target_estimator_critic(batches)
-            target_estimator_actor(batches)
+            if config.target_estimator_kwargs.critic.type == "gae":
+                target_estimator_critic(batches)
+            elif config.target_estimator_kwargs.critic.type == "oracle_mc":
+                value_target_critic = compute_oracle_mc_returns(
+                    batches,
+                    gamma=config.target_estimator_kwargs.critic.gamma,
+                )
+                batches.set("value_target_critic", value_target_critic)
+                batches.set("advantage_critic", value_target_critic - batches.get("state_value"))
+            else:
+                raise ValueError(
+                    f"Unknown critic target estimator type: {config.target_estimator_kwargs.critic.type}"
+                )
+
+            if config.target_estimator_kwargs.actor.type == "gae":
+                target_estimator_actor(batches)
+            else:
+                raise ValueError(f"Unknown actor target estimator type: {config.target_estimator_kwargs.actor.type}")
             timers["targets_batch"] = time.time() - timers["targets_batch"]
 
         # Flattens the batch dimensions (num_envs, num_frames) -> (num_envs * num_frames).
@@ -429,7 +497,12 @@ def main(config: DictConfig) -> None:
                 optimizer_policy.zero_grad()
                 optimizer_value.zero_grad()
                 timers["backward_minibatch"] = time.time()
-                with torch.autograd.set_detect_anomaly(True):
+                anomaly_context = (
+                    torch.autograd.set_detect_anomaly(True)
+                    if config.debug.autograd_anomaly
+                    else nullcontext()
+                )
+                with anomaly_context:
                     total_loss.backward()
                 timers["backward_minibatch"] = time.time() - timers["backward_minibatch"]
 
@@ -900,6 +973,9 @@ def fix_and_augment_config(config):
     config.optim.num_minibatches_per_epoch = config.collector.agent_steps_per_batch // config.optim.minibatch_size
     config.optim.max_gradient_steps_per_rollout = config.optim.num_minibatches_per_epoch * config.optim.num_epochs
     config.optim.max_total_gradient_steps = config.optim.max_gradient_steps_per_rollout * config.collector.num_batches
+
+    if config.target_estimator_kwargs.critic.type == "oracle_mc":
+        config.loss.value.kwargs.use_episodic_mask = True
 
     # Utilities
     config.working_dir = f"{Path.cwd()}"

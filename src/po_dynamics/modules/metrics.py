@@ -160,19 +160,20 @@ def compute_effective_ranks(data_list, data_groups, data_features):
 
 def compute_feature_norms(data_list, data_groups, data_features):
     """
-    Computes the norms of each of the data_features[i][j] in data_list[i] in a batched way.
+    Computes the norms of each of the data_features[i][j] in data_list[i].
+
+    Unlike effective-rank metrics, these statistics do not need tensors to have
+    identical feature dimensions. This matters when actor and critic feature
+    modules have different intermediate layers, e.g. critic-only LayerNorm.
     """
-    stack = [data[data_feature] for i, data in enumerate(data_list) for data_feature in data_features[i]]
-    groups = [f"{data_feature}_{group}" for i, group in enumerate(data_groups) for data_feature in data_features[i]]
-    features = torch.stack(stack, dim=0)  # (B, N, D)
-    norms = torch.linalg.norm(features, dim=-1).mean(dim=-1)
-    means = features.mean(dim=-1).mean(dim=-1)
-    stds = features.std(dim=-1).mean(dim=-1)
     out = {}
-    for i, data_feature_group in enumerate(groups):
-        out[f"feature_stats/norm_{data_feature_group}"] = norms[i]
-        out[f"feature_stats/avg_{data_feature_group}"] = means[i]
-        out[f"feature_stats/std_{data_feature_group}"] = stds[i]
+    for i, data in enumerate(data_list):
+        for data_feature in data_features[i]:
+            data_feature_group = f"{data_feature}_{data_groups[i]}"
+            features = data[data_feature]
+            out[f"feature_stats/norm_{data_feature_group}"] = torch.linalg.norm(features, dim=-1).mean()
+            out[f"feature_stats/avg_{data_feature_group}"] = features.mean(dim=-1).mean()
+            out[f"feature_stats/std_{data_feature_group}"] = features.std(dim=-1).mean()
     return out
 
 

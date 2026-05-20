@@ -58,3 +58,7 @@ models:
     linear_layers:
         num_layers: ${models.linear_layers.num_layers}
         layer_size: ${models.linear_layers.layer_size}
+    layernorm:
+        enabled: False
+        eps: 1e-5
+        elementwise_affine: True

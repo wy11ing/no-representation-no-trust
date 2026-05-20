@@ -16,6 +16,28 @@ from torchrl.modules.models.utils import SquashDims
 from po_dynamics.modules.env import OBS_KEY
 
 
+def _critic_layernorm_enabled(model_config) -> bool:
+    return bool(model_config.get("layernorm", {}).get("enabled", False))
+
+
+def _build_layernorm_linear_layers(model_config, device) -> list[nn.Module]:
+    layernorm_config = model_config.layernorm
+    layers = []
+    for layer_idx in range(model_config.linear_layers.num_layers):
+        layers.append(nn.LazyLinear(model_config.linear_layers.layer_size, device=device))
+        layers.append(
+            nn.LayerNorm(
+                model_config.linear_layers.layer_size,
+                eps=layernorm_config.eps,
+                elementwise_affine=layernorm_config.elementwise_affine,
+                device=device,
+            )
+        )
+        if layer_idx < model_config.linear_layers.num_layers - 1:
+            layers.append(getattr(nn, model_config.activation)())
+    return layers
+
+
 def forward_record_preactivations(module, x, activation_class):
     """Forward pass that records all preactivations recursively (if sequential inside sequential)
     Assumes all activation functions are the same.
@@ -67,6 +89,16 @@ def build_features_module(
     model_config, device, suffix="", pre_feature_layers=None
 ) -> tuple[TensorDictModule, list[nn.Module]]:
     """Returns a lazy sequential module representing the feature layers"""
+    layernorm_enabled = _critic_layernorm_enabled(model_config)
+    if layernorm_enabled and pre_feature_layers is not None:
+        raise ValueError(
+            "Critic LayerNorm cannot be inserted into shared pre_feature_layers without changing the actor."
+        )
+    if layernorm_enabled and model_config.conv_layers.num_layers > 0:
+        raise ValueError(
+            "Critic LayerNorm is currently supported only for MLP critics without convolutional layers."
+        )
+
     if pre_feature_layers is None:
         pre_feature_layers = []
         if model_config.conv_layers.num_layers > 0:
@@ -79,16 +111,19 @@ def build_features_module(
                     device=device,
                 )
             )
-        pre_feature_layers.append(
-            MLP(
-                num_cells=model_config.linear_layers.layer_size,
-                depth=model_config.linear_layers.num_layers - 1,
-                out_features=model_config.linear_layers.layer_size,
-                activation_class=getattr(nn, model_config.activation),
-                activate_last_layer=False,
-                device=device,
+        if layernorm_enabled:
+            pre_feature_layers.extend(_build_layernorm_linear_layers(model_config, device))
+        else:
+            pre_feature_layers.append(
+                MLP(
+                    num_cells=model_config.linear_layers.layer_size,
+                    depth=model_config.linear_layers.num_layers - 1,
+                    out_features=model_config.linear_layers.layer_size,
+                    activation_class=getattr(nn, model_config.activation),
+                    activate_last_layer=False,
+                    device=device,
+                )
             )
-        )
     feature_preactivation = TensorDictModule(
         SequentialRecordPreactivationsRecursive(*pre_feature_layers, activation_class=model_config.activation),
         in_keys=[OBS_KEY],

@@ -21,6 +21,16 @@ from po_dynamics.modules.env import OBS_KEY
 _NORM_CLASSES = (nn.LayerNorm, nn.BatchNorm1d, nn.BatchNorm2d, nn.GroupNorm, nn.InstanceNorm1d)
 
 
+def _build_layernorm_feature_layers(model_config, device, layer_size, layer_norm_learnable) -> list[nn.Module]:
+    layers = []
+    for layer_idx in range(model_config.linear_layers.num_layers):
+        layers.append(nn.LazyLinear(layer_size, device=device))
+        layers.append(nn.LayerNorm(layer_size, elementwise_affine=layer_norm_learnable, device=device))
+        if layer_idx < model_config.linear_layers.num_layers - 1:
+            layers.append(getattr(nn, model_config.activation)())
+    return layers
+
+
 def forward_record_preactivations(module, x, activation_class):
     """Forward pass that records all preactivations recursively (if sequential inside sequential)
     Assumes all activation functions are the same.
@@ -88,6 +98,8 @@ def build_features_module(
     )
     layer_norm_learnable = getattr(model_config, "layer_norm_learnable", True)
     layer_size = model_config.linear_layers.layer_size
+    if use_layernorm and model_config.conv_layers.num_layers > 0:
+        raise ValueError("LayerNorm is currently supported only for MLP feature trunks.")
     if pre_feature_layers is None:
         pre_feature_layers = []
         if model_config.conv_layers.num_layers > 0:
@@ -100,25 +112,20 @@ def build_features_module(
                     device=device,
                 )
             )
-        mlp_kwargs = dict(
-            num_cells=layer_size,
-            depth=model_config.linear_layers.num_layers - 1,
-            out_features=layer_size,
-            activation_class=getattr(nn, model_config.activation),
-            activate_last_layer=False,
-            device=device,
-        )
         if use_layernorm:
-            norm_kwargs = {"normalized_shape": [layer_size]}
-            if not layer_norm_learnable:
-                norm_kwargs["elementwise_affine"] = False
-            mlp_kwargs["norm_class"] = nn.LayerNorm
-            mlp_kwargs["norm_kwargs"] = norm_kwargs
-        pre_feature_layers.append(MLP(**mlp_kwargs))
-        if use_layernorm:
-            # Normalize the feature trunk output too, so the features activation sees a unit-variance input.
+            pre_feature_layers.extend(
+                _build_layernorm_feature_layers(model_config, device, layer_size, layer_norm_learnable)
+            )
+        else:
             pre_feature_layers.append(
-                nn.LayerNorm(layer_size, elementwise_affine=layer_norm_learnable, device=device)
+                MLP(
+                    num_cells=layer_size,
+                    depth=model_config.linear_layers.num_layers - 1,
+                    out_features=layer_size,
+                    activation_class=getattr(nn, model_config.activation),
+                    activate_last_layer=False,
+                    device=device,
+                )
             )
     feature_preactivation = TensorDictModule(
         SequentialRecordPreactivationsRecursive(*pre_feature_layers, activation_class=model_config.activation),
@@ -130,7 +137,16 @@ def build_features_module(
         in_keys=["features_preactivation" + suffix],
         out_keys=["features" + suffix],
     )
-    return TensorDictSequential(feature_preactivation, features), pre_feature_layers
+    modules = [feature_preactivation, features]
+    if use_layernorm:
+        modules.append(
+            TensorDictModule(
+                nn.LayerNorm(layer_size, elementwise_affine=layer_norm_learnable, device=device),
+                in_keys=["features" + suffix],
+                out_keys=["features" + suffix],
+            )
+        )
+    return TensorDictSequential(*modules), pre_feature_layers
 
 
 def build_value_module(model_config, device, pre_feature_layers=None) -> tuple[TensorDictModule, TensorDictModule]:

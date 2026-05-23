@@ -1,0 +1,17 @@
+# @package _global_
+
+# Actor-only LayerNorm on top of PPO-clip.
+# The critic feature trunk is kept identical to the PPO baseline.
+
+defaults:
+  - ppo-clip
+  - _self_
+
+algo: actor-ln
+
+models:
+  actor:
+    layer_norm: True
+    layer_norm_learnable: True
+  critic:
+    layer_norm: False

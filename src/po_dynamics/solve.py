@@ -68,6 +68,15 @@ def compute_oracle_mc_returns(batches, gamma: float):
     return returns
 
 
+def compute_batch_mean_centered_returns(returns, complete_episode_mask=None):
+    if complete_episode_mask is None:
+        return returns - returns.mean()
+
+    n_valid = complete_episode_mask.sum().clamp_min(1)
+    baseline = (returns * complete_episode_mask).sum() / n_valid
+    return (returns - baseline) * complete_episode_mask
+
+
 def configure_runtime(config: DictConfig):
     """Apply process-wide runtime settings before env workers are spawned."""
     num_threads = config.runtime.get("torch_num_threads", None)
@@ -359,13 +368,21 @@ def main(config: DictConfig) -> None:
                     torch.bernoulli(torch.full(batches.shape, 0.1)).unsqueeze(-1).to(config.device.training)
                 )  # 0.1 probability of keeping
 
+            oracle_mc_returns_by_gamma = {}
+
+            def get_oracle_mc_returns(gamma):
+                gamma = float(gamma)
+                if gamma not in oracle_mc_returns_by_gamma:
+                    oracle_mc_returns_by_gamma[gamma] = compute_oracle_mc_returns(
+                        batches,
+                        gamma=gamma,
+                    )
+                return oracle_mc_returns_by_gamma[gamma]
+
             if config.target_estimator_kwargs.critic.type == "gae":
                 target_estimator_critic(batches)
             elif config.target_estimator_kwargs.critic.type == "oracle_mc":
-                value_target_critic = compute_oracle_mc_returns(
-                    batches,
-                    gamma=config.target_estimator_kwargs.critic.gamma,
-                )
+                value_target_critic = get_oracle_mc_returns(config.target_estimator_kwargs.critic.gamma)
                 batches.set("value_target_critic", value_target_critic)
                 batches.set("advantage_critic", value_target_critic - batches.get("state_value"))
             else:
@@ -375,6 +392,16 @@ def main(config: DictConfig) -> None:
 
             if config.target_estimator_kwargs.actor.type == "gae":
                 target_estimator_actor(batches)
+            elif config.target_estimator_kwargs.actor.type == "oracle_mc":
+                value_target_actor = get_oracle_mc_returns(config.target_estimator_kwargs.actor.gamma)
+                complete_episode_mask = None
+                if loss_module_policy.use_episodic_mask:
+                    complete_episode_mask = batches.get(loss_module_policy.tensor_keys.complete_episode_mask)
+                batches.set("value_target_actor", value_target_actor)
+                batches.set(
+                    "advantage_actor",
+                    compute_batch_mean_centered_returns(value_target_actor, complete_episode_mask),
+                )
             else:
                 raise ValueError(f"Unknown actor target estimator type: {config.target_estimator_kwargs.actor.type}")
             timers["targets_batch"] = time.time() - timers["targets_batch"]
@@ -979,6 +1006,8 @@ def fix_and_augment_config(config):
 
     if config.target_estimator_kwargs.critic.type == "oracle_mc":
         config.loss.value.kwargs.use_episodic_mask = True
+    if config.target_estimator_kwargs.actor.type == "oracle_mc":
+        config.loss.policy.kwargs.use_episodic_mask = True
 
     # Utilities
     config.working_dir = f"{Path.cwd()}"

@@ -90,6 +90,7 @@ optim:
     algo: ${optim.algo}
     max_grad_norm: ${optim.max_grad_norm}
     reset_state: ${optim.reset_state}
+    num_epochs: ${optim.num_epochs}
     kwargs:
       lr: ${optim.kwargs.lr}
       betas: ${optim.kwargs.betas}

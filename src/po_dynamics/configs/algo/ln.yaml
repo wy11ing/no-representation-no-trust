@@ -13,3 +13,9 @@ algo: ln
 models:
   layer_norm: True
   layer_norm_learnable: True
+  actor:
+    layer_norm: True
+    layer_norm_learnable: True
+  critic:
+    layer_norm: True
+    layer_norm_learnable: True

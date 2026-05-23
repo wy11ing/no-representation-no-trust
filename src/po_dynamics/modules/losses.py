@@ -76,6 +76,7 @@ class PPOLoss(BaseLoss):
         feature_trust_use_preactivation: bool = True,  # Use preactivation for feature trust region.
         feature_trust_all_layers: bool = False,  # Else only on the last feature layer.
         safe_logratio: bool = False,  # Use clamp logratio to avoid NaNs in the gradients.
+        chain_sp_coef: float = 0.0,  # CHAIN-SP: KL(current‖sampling_policy). Set to 0 to disable.
     ):
         super().__init__()
         self.actor = actor
@@ -114,6 +115,7 @@ class PPOLoss(BaseLoss):
         self.feature_trust_use_preactivation = feature_trust_use_preactivation
         self.feature_trust_all_layers = feature_trust_all_layers
         self.safe_logratio = safe_logratio
+        self.chain_sp_coef = chain_sp_coef
 
     def _refresh_in_keys(self):
         self.in_keys = [
@@ -199,6 +201,19 @@ class PPOLoss(BaseLoss):
             # so take mean over samples_mc_entropy and keep batch dimension
         entropy = entropy.unsqueeze(-1)  # [B, 1]
 
+        # CHAIN-SP: penalize KL(current policy ‖ sampling policy).
+        # prev_dist is built from the stored rollout distribution parameters (the sampling policy).
+        # new_dist is the current updated policy.
+        if self.chain_sp_coef > 0.0:
+            try:
+                kl_chain_sp = torch.distributions.kl.kl_divergence(new_dist, prev_dist)
+            except NotImplementedError:
+                x = new_dist.sample((self.samples_mc_kl,))
+                kl_chain_sp = (new_dist.log_prob(x) - prev_dist.log_prob(x)).mean(0)
+            kl_chain_sp = kl_chain_sp.unsqueeze(-1)
+        else:
+            kl_chain_sp = torch.zeros_like(kl)
+
         # Feature trust-region.
         # loss on higher than margin.
         if self.feature_trust_use_preactivation:
@@ -242,6 +257,7 @@ class PPOLoss(BaseLoss):
         entropy = (entropy * complete_episode_mask).mean() * correction_factor
         features_loss = (features_loss * complete_episode_mask).mean() * correction_factor
         features_outoftrust = (features_outoftrust.detach().float() * complete_episode_mask).mean() * correction_factor
+        kl_chain_sp = (kl_chain_sp * complete_episode_mask).mean() * correction_factor
 
         return TensorDict(
             {
@@ -249,6 +265,7 @@ class PPOLoss(BaseLoss):
                 "loss_kl": self.beta_kl * kl,
                 "loss_entropy": -self.entropy_coef * entropy,
                 "loss_features_policy": self.feature_trust_region_coef * features_loss,
+                "loss_chain_sp_policy": self.chain_sp_coef * kl_chain_sp,
                 "clipped_fraction": clipped_fraction.detach(),
                 "neg_policy_advantage": -gain_no_clip.detach(),
                 "policy_prob_ratio": prob_ratio.detach(),
@@ -258,6 +275,7 @@ class PPOLoss(BaseLoss):
                 "beta_kl": self.beta_kl.clone(),
                 "features_policy_loss_no_coef": features_loss.detach(),
                 "features_policy_outoftrust_fraction": features_outoftrust.detach(),
+                "chain_sp_kl_no_coef": kl_chain_sp.detach(),
             },
             [],
         )
@@ -274,16 +292,18 @@ class PPOLoss(BaseLoss):
             self.beta_kl.data = self.beta_kl.data * self.beta_decrement
 
 
-class ValueLoss(BaseLoss):
-    """Computes the loss of a value network for a given targets."""
+class EvidentialValueLoss(BaseLoss):
+    """Evidential value loss for EPPO (Evidential Proximal Policy Optimization).
+
+    Trains a Normal-Inverse-Gamma (NIG) critic with its negative log-likelihood
+    and Bayesian regularization priors, matching the EPPO notebook implementation.
+    The critic's mean (gamma) is used as state_value, so GAE works unchanged.
+    """
 
     @dataclass
     class _AcceptedKeys:
-        reward: NestedKey = "reward"
-        done: NestedKey = "done"
-        terminated: NestedKey = "terminated"
         complete_episode_mask: NestedKey = "complete_episode_mask"
-        value_target: NestedKey = "value_target"  # GAE, etc.
+        value_target: NestedKey = "value_target"
 
     default_keys = _AcceptedKeys()
 
@@ -293,24 +313,23 @@ class ValueLoss(BaseLoss):
         *,
         coef: float = 1.0,
         use_episodic_mask: bool = False,
-        loss_type: str = "l2",  # \in {"l2", "l1" or "smooth_l1" (kind of Huber loss)}
-        feature_trust_region_regularize_or_clip: str = "regularize",  # \in {"regularize", "clip"}
-        feature_trust_region_coef: float = 0.0,  # For use with regularization. Set to 0 to disable trust region.
-        feature_trust_region_limit: float = 0.1,  # For use with clip.
-        feature_trust_region_type: str = "l2",  # \in {"l2", "cosine"}
-        feature_trust_use_preactivation: bool = True,  # Use preactivation for feature trust region.
-        feature_trust_all_layers: bool = False,  # Else only on the last feature layer
+        regularization_coeff: float = 0.01,
+        loss_type: str = None,  # accepted but unused; inherited from base value kwargs
+        feature_trust_region_regularize_or_clip: str = "regularize",
+        feature_trust_region_coef: float = 0.0,
+        feature_trust_region_limit: float = 0.1,
+        feature_trust_region_type: str = "l2",
+        feature_trust_use_preactivation: bool = True,
+        feature_trust_all_layers: bool = False,
     ):
         super().__init__()
         self.critic = critic
         self._tensor_keys = self._AcceptedKeys()
         self._refresh_in_keys()
-        self.out_keys = [
-            "loss_critic",
-        ]
+        self.out_keys = ["loss_critic"]
         self.coef = coef
         self.use_episodic_mask = use_episodic_mask
-        self.loss_type = loss_type
+        self.regularization_coeff = regularization_coeff
         self.feature_trust_region_coef = feature_trust_region_coef
         self.feature_trust_region_limit = feature_trust_region_limit
         self.feature_trust_region_regularize_or_clip = feature_trust_region_regularize_or_clip
@@ -340,12 +359,159 @@ class ValueLoss(BaseLoss):
 
         new_tensordict = prev_tensordict.select(*self.critic.in_keys)
         self.critic(new_tensordict)
+
+        gamma = new_tensordict.get("state_value")
+        v = new_tensordict.get("evid_v")
+        alpha = new_tensordict.get("evid_alpha")
+        beta = new_tensordict.get("evid_beta")
+
+        # NIG negative log-likelihood (Amini et al., 2020 evidential deep learning)
+        two_beta_lambda = 2.0 * beta * (1.0 + v)
+        nig_nll = (
+            -0.5 * torch.log(v)
+            - alpha * torch.log(two_beta_lambda)
+            + (alpha + 0.5) * torch.log(v * (target - gamma) ** 2 + two_beta_lambda)
+            + torch.lgamma(alpha)
+            - torch.lgamma(alpha + 0.5)
+        )
+
+        # Bayesian regularization: log-prob under conjugate priors (computed analytically
+        # to avoid device placement issues with torch.distributions).
+        # gamma ~ N(0, 100):  log p = -0.5*(gamma/100)^2
+        reg_gamma = -0.5 * (gamma / 100.0).pow(2)
+        # v ~ Gamma(5, 1):    log p = 4*log(v) - v  (+ const)
+        reg_v = 4.0 * torch.log(v) - v
+        # alpha-1 ~ Gamma(5, 1): log p = 4*log(alpha-1) - (alpha-1)  (+ const)
+        reg_alpha = 4.0 * torch.log(alpha - 1.0) - (alpha - 1.0)
+        # beta ~ Gamma(5, 1): log p = 4*log(beta) - beta  (+ const)
+        reg_beta = 4.0 * torch.log(beta) - beta
+        regularization = reg_gamma + reg_v + reg_alpha + reg_beta
+
+        loss = nig_nll - self.regularization_coeff * regularization
+
+        # Feature trust-region (identical interface to ValueLoss).
+        if self.feature_trust_use_preactivation:
+            feats_key = "all_preactivations_value" if self.feature_trust_all_layers else "features_preactivation_value"
+        else:
+            if self.feature_trust_all_layers:
+                raise NotImplementedError("Feature trust region on all layers post-activation not implemented.")
+            feats_key = "features_value"
+
+        features_l2 = (new_tensordict[feats_key] - prev_tensordict[feats_key]).pow(2).mean(-1).unsqueeze(-1)
+        features_cosine = torch.nn.functional.cosine_similarity(
+            new_tensordict[feats_key], prev_tensordict[feats_key], dim=-1
+        ).unsqueeze(-1)
+
+        if self.feature_trust_region_type == "cosine":
+            features_outoftrust = features_cosine.detach() < (1 - self.feature_trust_region_limit)
+            features_loss = -features_cosine
+        elif self.feature_trust_region_type == "l2":
+            features_outoftrust = features_l2.detach() > self.feature_trust_region_limit
+            features_loss = features_l2
+        else:
+            raise ValueError(f"Unknown feature trust region type {self.feature_trust_region_type}")
+
+        if self.feature_trust_region_regularize_or_clip == "clip":
+            loss = (loss * features_outoftrust.float()).detach() + loss * (1 - features_outoftrust.float())
+            features_loss = features_loss.detach()
+
+        loss = (loss * complete_episode_mask).mean() * correction_factor
+        features_loss = (features_loss * complete_episode_mask).mean() * correction_factor
+        features_outoftrust = (features_outoftrust.float() * complete_episode_mask).mean() * correction_factor
+
+        return TensorDict(
+            {
+                "loss_critic": self.coef * loss,
+                "loss_features_value": self.feature_trust_region_coef * features_loss,
+                "features_value_loss_no_coef": features_loss.detach(),
+                "features_value_outoftrust_fraction": features_outoftrust,
+            },
+            [],
+        )
+
+
+class ValueLoss(BaseLoss):
+    """Computes the loss of a value network for a given targets."""
+
+    @dataclass
+    class _AcceptedKeys:
+        reward: NestedKey = "reward"
+        done: NestedKey = "done"
+        terminated: NestedKey = "terminated"
+        complete_episode_mask: NestedKey = "complete_episode_mask"
+        value_target: NestedKey = "value_target"  # GAE, etc.
+
+    default_keys = _AcceptedKeys()
+
+    def __init__(
+        self,
+        critic: TensorDictModule,
+        *,
+        coef: float = 1.0,
+        use_episodic_mask: bool = False,
+        loss_type: str = "l2",  # \in {"l2", "l1" or "smooth_l1" (kind of Huber loss)}
+        feature_trust_region_regularize_or_clip: str = "regularize",  # \in {"regularize", "clip"}
+        feature_trust_region_coef: float = 0.0,  # For use with regularization. Set to 0 to disable trust region.
+        feature_trust_region_limit: float = 0.1,  # For use with clip.
+        feature_trust_region_type: str = "l2",  # \in {"l2", "cosine"}
+        feature_trust_use_preactivation: bool = True,  # Use preactivation for feature trust region.
+        feature_trust_all_layers: bool = False,  # Else only on the last feature layer
+        chain_sp_coef: float = 0.0,  # CHAIN-SP: (V_sampling − V_current)². Set to 0 to disable.
+    ):
+        super().__init__()
+        self.critic = critic
+        self._tensor_keys = self._AcceptedKeys()
+        self._refresh_in_keys()
+        self.out_keys = [
+            "loss_critic",
+        ]
+        self.coef = coef
+        self.use_episodic_mask = use_episodic_mask
+        self.loss_type = loss_type
+        self.feature_trust_region_coef = feature_trust_region_coef
+        self.feature_trust_region_limit = feature_trust_region_limit
+        self.feature_trust_region_regularize_or_clip = feature_trust_region_regularize_or_clip
+        self.feature_trust_region_type = feature_trust_region_type
+        self.feature_trust_use_preactivation = feature_trust_use_preactivation
+        self.feature_trust_all_layers = feature_trust_all_layers
+        self.chain_sp_coef = chain_sp_coef
+
+    def _refresh_in_keys(self):
+        self.in_keys = [
+            self.tensor_keys.value_target,
+            self.tensor_keys.complete_episode_mask,
+            *self.critic.in_keys,
+        ]
+
+    def forward(self, prev_tensordict: TensorDictBase) -> TensorDict:
+        target = prev_tensordict.get(self.tensor_keys.value_target)
+        if self.use_episodic_mask:
+            complete_episode_mask = prev_tensordict.get(self.tensor_keys.complete_episode_mask)
+            n_mask_valid = complete_episode_mask.sum()
+            if n_mask_valid > 0:
+                correction_factor = complete_episode_mask.numel() / n_mask_valid
+            else:
+                correction_factor = 0.0
+        else:
+            complete_episode_mask = 1.0
+            correction_factor = 1.0
+
+        new_tensordict = prev_tensordict.select(*self.critic.in_keys)
+        self.critic(new_tensordict)
         value = new_tensordict.get("state_value")
         loss = distance_loss(
             value,
             target,
             loss_function=self.loss_type,
         )
+
+        # CHAIN-SP: penalize (V_sampling − V_current)².
+        # "state_value_sampling" is stored in solve.py before training starts (sampling-policy outputs).
+        if self.chain_sp_coef > 0.0:
+            value_sampling = prev_tensordict.get("state_value_sampling")
+            chain_sp_value_loss = (value_sampling.detach() - value).pow(2)
+        else:
+            chain_sp_value_loss = torch.zeros_like(loss)
 
         # Feature trust-region.
         # loss on higher than margin.
@@ -383,13 +549,16 @@ class ValueLoss(BaseLoss):
         loss = (loss * complete_episode_mask).mean() * correction_factor
         features_loss = (features_loss * complete_episode_mask).mean() * correction_factor
         features_outoftrust = (features_outoftrust.float() * complete_episode_mask).mean() * correction_factor
+        chain_sp_value_loss = (chain_sp_value_loss * complete_episode_mask).mean() * correction_factor
 
         return TensorDict(
             {
                 "loss_critic": self.coef * loss,
                 "loss_features_value": self.feature_trust_region_coef * features_loss,
+                "loss_chain_sp_value": self.chain_sp_coef * chain_sp_value_loss,
                 "features_value_loss_no_coef": features_loss.detach(),
                 "features_value_outoftrust_fraction": features_outoftrust,
+                "chain_sp_value_loss_no_coef": chain_sp_value_loss.detach(),
             },
             [],
         )

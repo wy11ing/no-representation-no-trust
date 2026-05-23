@@ -1,0 +1,17 @@
+# @package _global_
+
+# PPO + LayerNorm No Scaling (LN-NS).
+# LayerNorm with gamma fixed to 1 and beta fixed to 0 (elementwise_affine=False).
+# Enforces zero-mean, unit-variance activations without any learned rescaling.
+# Matches the "LN-NS" intervention in Table 2 of:
+# "Data, Auxiliary Losses, or Normalization Layers for Plasticity? A case study with PPO on Atari"
+
+defaults:
+  - ppo-clip
+  - _self_
+
+algo: ln-ns
+
+models:
+  layer_norm: True
+  layer_norm_learnable: False

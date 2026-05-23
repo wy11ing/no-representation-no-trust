@@ -1,0 +1,25 @@
+# @package _global_
+
+# MuJoCo hyperparameters for EPPO.
+# Inherits all MuJoCo-PPO hyperparameters (lr, batch size, gamma, lambda, etc.)
+# so runs are directly comparable to the ppo-clip baseline.
+# The loss.value.module override must live here (env_algo loads last in Hydra defaults)
+# so it wins over solve.yaml's _self_.
+
+defaults:
+  - gym-mujoco-ppo
+  - _self_
+
+loss:
+  value:
+    module: EvidentialValueLoss
+    kwargs:
+      coef: 1.0
+      use_episodic_mask: ${collector.is_episodic}
+      regularization_coeff: 0.01
+      feature_trust_region_regularize_or_clip: "regularize"
+      feature_trust_region_coef: 0.
+      feature_trust_region_limit: 0.1
+      feature_trust_region_type: "l2"
+      feature_trust_use_preactivation: True
+      feature_trust_all_layers: False

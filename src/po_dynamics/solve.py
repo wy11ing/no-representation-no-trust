@@ -83,9 +83,15 @@ def main(config: DictConfig) -> None:
     policy_module, _ = modules.models.build_policy_module(
         config.models.actor, config.env.action_space, train_env.action_spec, config.device.training, pre_feature_layers
     )
-    value_module, _ = modules.models.build_value_module(
-        config.models.critic, config.device.training, pre_feature_layers
-    )
+    _value_loss_module_name = config.loss.value.get("module", "ValueLoss")
+    if _value_loss_module_name == "EvidentialValueLoss":
+        value_module, _ = modules.models.build_evidential_value_module(
+            config.models.critic, config.device.training, pre_feature_layers
+        )
+    else:
+        value_module, _ = modules.models.build_value_module(
+            config.models.critic, config.device.training, pre_feature_layers
+        )
     # And initialize lazy tensors of model parameters.
     dummy_t = train_env.reset().to(config.device.training)
     with torch.no_grad():
@@ -147,7 +153,8 @@ def main(config: DictConfig) -> None:
     loss_module_policy.set_keys(advantage=config.loss.policy.advantage)
     logger.debug(f"Loss module: {loss_module_policy}")
     # Value Loss
-    loss_module_value = modules.losses.ValueLoss(critic=value_module, **config.loss.value.kwargs)
+    _value_loss_class = getattr(modules.losses, config.loss.value.get("module", "ValueLoss"))
+    loss_module_value = _value_loss_class(critic=value_module, **config.loss.value.kwargs)
     loss_module_value.set_keys(value_target="value_target_critic")
 
     # Optimizer and scheduler.
@@ -313,6 +320,11 @@ def main(config: DictConfig) -> None:
 
         # Flattens the batch dimensions (num_envs, num_frames) -> (num_envs * num_frames).
         data = batches.reshape(-1)
+
+        # Store sampling-policy state values for CHAIN-SP auxiliary loss.
+        # data["state_value"] was just computed above by the current (= sampling) policy before any gradient updates.
+        if getattr(loss_module_value, "chain_sp_coef", 0.0) > 0.0:
+            data.set("state_value_sampling", data.get("state_value").clone())
         if batch_logger.log_this_round:
             timers["eff_rnk_batch"] = time.time()
             batch_logs.update_with_prefix(
@@ -360,6 +372,9 @@ def main(config: DictConfig) -> None:
                         ),
                         **metrics.compute_policy_diversity(data, policy_module),
                         **metrics.compute_value_diversity(data),
+                        **metrics.compute_explained_variance(
+                            data["state_value"], data["value_target_critic"]
+                        ),
                     },
                     "start/",
                 )
@@ -601,6 +616,9 @@ def main(config: DictConfig) -> None:
                             ),
                             **metrics.compute_policy_diversity(end_data, policy_module),
                             **metrics.compute_value_diversity(end_data),
+                            **metrics.compute_explained_variance(
+                                end_data["state_value"], data["value_target_critic"]
+                            ),
                             **compute_kl_batch(data, end_data, policy_module),
                             "losses_policy_batch_": losses_policy_batch,
                             "losses_value_batch_": losses_value_batch,

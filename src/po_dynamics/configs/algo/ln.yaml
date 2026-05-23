@@ -1,0 +1,17 @@
+# @package _global_
+
+# PPO + LayerNorm (LN) — Ba et al., 2016.
+# LayerNorm with learnable affine parameters (gamma, beta) inserted after each
+# linear layer in both actor and critic, before the activation function.
+# Matches the "LN" intervention in Table 2 of:
+# "Data, Auxiliary Losses, or Normalization Layers for Plasticity? A case study with PPO on Atari"
+
+defaults:
+  - ppo-clip
+  - _self_
+
+algo: ln
+
+models:
+  layer_norm: True
+  layer_norm_learnable: True

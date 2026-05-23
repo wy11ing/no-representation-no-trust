@@ -16,6 +16,11 @@ from torchrl.modules.models.utils import SquashDims
 from po_dynamics.modules.env import OBS_KEY
 
 
+# Norm layers are skipped when recording preactivations so that only the linear
+# output (pre-norm, pre-activation) is recorded — consistent across LN and non-LN runs.
+_NORM_CLASSES = (nn.LayerNorm, nn.BatchNorm1d, nn.BatchNorm2d, nn.GroupNorm, nn.InstanceNorm1d)
+
+
 def forward_record_preactivations(module, x, activation_class):
     """Forward pass that records all preactivations recursively (if sequential inside sequential)
     Assumes all activation functions are the same.
@@ -41,7 +46,7 @@ def forward_record_preactivations(module, x, activation_class):
             all_preactivations.extend(preactivations)
     else:
         x = module(x)
-        if not (isinstance(module, activation_class) or isinstance(module, SquashDims)):
+        if not (isinstance(module, activation_class) or isinstance(module, SquashDims) or isinstance(module, _NORM_CLASSES)):
             all_preactivations.append(x)
     return x, all_preactivations
 
@@ -79,14 +84,23 @@ def build_features_module(
                     device=device,
                 )
             )
+        layer_norm = getattr(model_config, "layer_norm", False)
+        layer_norm_learnable = getattr(model_config, "layer_norm_learnable", True)
+        layer_size = model_config.linear_layers.layer_size
+        norm_class = nn.LayerNorm if layer_norm else None
+        norm_kwargs = {"normalized_shape": [layer_size]}
+        if not layer_norm_learnable:
+            norm_kwargs["elementwise_affine"] = False
         pre_feature_layers.append(
             MLP(
-                num_cells=model_config.linear_layers.layer_size,
+                num_cells=layer_size,
                 depth=model_config.linear_layers.num_layers - 1,
-                out_features=model_config.linear_layers.layer_size,
+                out_features=layer_size,
                 activation_class=getattr(nn, model_config.activation),
                 activate_last_layer=False,
                 device=device,
+                norm_class=norm_class,
+                norm_kwargs=norm_kwargs if layer_norm else None,
             )
         )
     feature_preactivation = TensorDictModule(
@@ -209,6 +223,47 @@ def model_snapshots(
         "action_spec": action_spec,
         "counters": counters,
     }
+
+
+class EvidentialOutputModule(nn.Module):
+    """Maps the feature layer output to Normal-Inverse-Gamma (NIG) parameters.
+
+    Outputs:
+        state_value: gamma, the predicted mean (used as value estimate by GAE)
+        evid_v:      v > 0, precision of the mean prior
+        evid_alpha:  alpha > 1, inverse-gamma shape
+        evid_beta:   beta > 0, inverse-gamma scale
+    """
+
+    def __init__(self, device=None):
+        super().__init__()
+        self.linear = nn.LazyLinear(4, device=device)
+
+    def forward(self, x):
+        out = self.linear(x)
+        gamma = out[..., 0:1]
+        v = out[..., 1:2].exp()
+        alpha = out[..., 2:3].exp() + 1.0
+        beta = out[..., 3:4].exp()
+        return gamma, v, alpha, beta
+
+
+def build_evidential_value_module(model_config, device, pre_feature_layers=None) -> tuple[TensorDictModule, TensorDictModule]:
+    """Builds an evidential value module (NIG critic) compatible with the existing training loop.
+
+    Outputs state_value (= gamma, the NIG mean) so GAE works unchanged.
+    Also outputs evid_v, evid_alpha, evid_beta for use in EvidentialValueLoss.
+    """
+    features_module, _ = build_features_module(
+        model_config, device, suffix="_value", pre_feature_layers=pre_feature_layers
+    )
+    output_module = TensorDictModule(
+        EvidentialOutputModule(device=device),
+        in_keys=["features_value"],
+        out_keys=["state_value", "evid_v", "evid_alpha", "evid_beta"],
+    )
+    value_module = TensorDictSequential(features_module, output_module)
+    return value_module, features_module
 
 
 def load_models(

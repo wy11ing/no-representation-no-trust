@@ -1,0 +1,16 @@
+# @package _global_
+
+# PPO + LayerNorm on MuJoCo continuous-control environments.
+# Switch env with: env.name=Hopper-v4  or  env.name=Humanoid-v4
+# For no-scaling variant use algo=ln-ns instead.
+
+defaults:
+  - gym-mujoco-ppo-clip
+  - _self_
+
+env:
+  name: Hopper-v4
+
+models:
+  layer_norm: True
+  layer_norm_learnable: True

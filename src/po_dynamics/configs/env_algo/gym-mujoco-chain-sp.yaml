@@ -1,0 +1,19 @@
+# @package _global_
+
+# CHAIN-SP on MuJoCo continuous-control environments.
+# Switch the target env at run time with: env.name=Hopper-v4  or  env.name=Humanoid-v4
+
+defaults:
+  - gym-mujoco-ppo-clip
+  - _self_
+
+env:
+  name: Hopper-v4   # override with env.name=Humanoid-v4 for Humanoid
+
+loss:
+  policy:
+    kwargs:
+      chain_sp_coef: 1.0
+  value:
+    kwargs:
+      chain_sp_coef: 1.0

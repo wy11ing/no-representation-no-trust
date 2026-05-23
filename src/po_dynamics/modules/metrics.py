@@ -6,6 +6,27 @@ from torch.nn import functional as F
 from po_dynamics.utils.logging import dict_with_prefix
 
 
+def compute_explained_variance(values: torch.Tensor, targets: torch.Tensor) -> dict:
+    """Explained variance of the value function predictions.
+
+    EV = 1 - Var(targets - values) / Var(targets)
+
+    Interpretation:
+        1.0  → perfect predictions
+        0.0  → no better than predicting the mean
+        < 0  → worse than the mean baseline
+    """
+    values = values.detach().float().flatten()
+    targets = targets.detach().float().flatten()
+    residual_var = (targets - values).var()
+    target_var = targets.var()
+    if target_var < 1e-8:
+        ev = torch.tensor(float("nan"))
+    else:
+        ev = 1.0 - residual_var / target_var
+    return {"value/explained_variance": ev.item()}
+
+
 def compute_ranks_from_features(feature_matrices):
     """Computes different approximations of the rank of the feature matrices.
 

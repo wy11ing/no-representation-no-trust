@@ -1,0 +1,24 @@
+# @package _global_
+
+# CHAIN-SP (CHAIN Sampling Policy) from:
+# "Data, Auxiliary Losses, or Normalization Layers for Plasticity? A case study with PPO on Atari"
+# Pyatko et al., 2025.
+#
+# Auxiliary churn-reduction losses that regularize toward the sampling policy:
+#   Actor:  L = coef * KL(pi_theta(s) || pi_{theta_t}(s))
+#   Critic: L = coef * (V_{phi_t}(s) - V_phi(s))^2
+# where theta_t / phi_t are the parameters used during rollout collection.
+
+defaults:
+  - ppo-clip
+  - _self_
+
+algo: chain-sp
+
+loss:
+  policy:
+    kwargs:
+      chain_sp_coef: 1.0
+  value:
+    kwargs:
+      chain_sp_coef: 1.0

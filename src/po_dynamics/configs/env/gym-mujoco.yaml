@@ -30,6 +30,8 @@ collector:
 models:
   share_features: False
   activation: Tanh
+  layer_norm: False
+  layer_norm_learnable: True
   conv_layers:
     num_layers: 0
     num_filters: [ ]  # List of filter sizes.
@@ -40,6 +42,8 @@ models:
     layer_size: 64
   actor:
     activation: ${models.activation}
+    layer_norm: ${models.layer_norm}
+    layer_norm_learnable: ${models.layer_norm_learnable}
     conv_layers:
       num_layers: ${models.conv_layers.num_layers}
       num_filters: ${models.conv_layers.num_filters}
@@ -50,6 +54,8 @@ models:
       layer_size: ${models.linear_layers.layer_size}
   critic:
     activation: ${models.activation}
+    layer_norm: ${models.layer_norm}
+    layer_norm_learnable: ${models.layer_norm_learnable}
     conv_layers:
         num_layers: ${models.conv_layers.num_layers}
         num_filters: ${models.conv_layers.num_filters}

@@ -121,10 +121,10 @@ Avoid LayerNorm on `state_value` in the first experiment. Normalizing a single s
 The LayerNorm ablation is now implemented in these files:
 
 - `src/po_dynamics/modules/models.py`
-  - added `_critic_layernorm_enabled(...)`
-  - added `_build_layernorm_linear_layers(...)`
-  - when `models.critic.layernorm.enabled=true`, the critic feature MLP is built as repeated `LazyLinear -> LayerNorm -> activation` blocks
+  - added `_build_layernorm_feature_layers(...)`
+  - when `models.critic.layer_norm=true`, the critic feature MLP is built as repeated `LazyLinear -> LayerNorm -> activation` blocks
   - the final feature layer is `LazyLinear -> LayerNorm`, then the existing feature activation produces `features_value`
+  - no extra LayerNorm is applied to `features_value` after that activation
   - the scalar value head remains `nn.LazyLinear(1)` with no LayerNorm
   - shared-feature mode is rejected when critic LayerNorm is enabled, because inserting critic-only LayerNorm into shared layers would also change the actor
 

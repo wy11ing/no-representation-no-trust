@@ -138,14 +138,6 @@ def build_features_module(
         out_keys=["features" + suffix],
     )
     modules = [feature_preactivation, features]
-    if use_layernorm:
-        modules.append(
-            TensorDictModule(
-                nn.LayerNorm(layer_size, elementwise_affine=layer_norm_learnable, device=device),
-                in_keys=["features" + suffix],
-                out_keys=["features" + suffix],
-            )
-        )
     return TensorDictSequential(*modules), pre_feature_layers
 
 

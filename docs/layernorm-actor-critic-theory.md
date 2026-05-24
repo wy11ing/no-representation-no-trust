@@ -19,7 +19,6 @@ In this repository, when `layer_norm: True`, the MLP trunk is effectively:
 ```text
 Linear -> LayerNorm -> activation
 Linear -> LayerNorm -> activation
-LayerNorm on trunk output
 output head unchanged
 ```
 

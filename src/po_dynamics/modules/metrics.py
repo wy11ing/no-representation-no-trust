@@ -211,6 +211,35 @@ def compute_value_diversity(data):
     )
 
 
+def compute_advantage_stats(data, gae_key="advantage_critic", mc_key="advantage_mc"):
+    """Per-batch advantage statistics plus GAE-vs-MC agreement.
+
+    Returns:
+      adv/gae_mean, adv/gae_std, adv/gae_var
+      adv/mc_mean,  adv/mc_std,  adv/mc_var
+      adv/corr_gae_mc       Pearson correlation between GAE and MC advantages
+      adv/sign_agree_gae_mc fraction of samples with matching sign
+    """
+    out = {}
+    keys = data.keys(include_nested=True)
+    for label, key in [("gae", gae_key), ("mc", mc_key)]:
+        if key not in keys:
+            continue
+        a = data[key].squeeze(-1).float()
+        out[f"adv/{label}_mean"] = a.mean()
+        out[f"adv/{label}_std"] = a.std()
+        out[f"adv/{label}_var"] = a.var()
+    if gae_key in keys and mc_key in keys:
+        a_gae = data[gae_key].squeeze(-1).float()
+        a_mc = data[mc_key].squeeze(-1).float()
+        ag = a_gae - a_gae.mean()
+        am = a_mc - a_mc.mean()
+        denom = (ag.std() * am.std()).clamp_min(1e-8)
+        out["adv/corr_gae_mc"] = (ag * am).mean() / denom
+        out["adv/sign_agree_gae_mc"] = (torch.sign(a_gae) == torch.sign(a_mc)).float().mean()
+    return out
+
+
 def compute_explained_variance(data, value_target_key="value_target_critic"):
     """Critic explained variance: 1 - Var(target - value) / Var(target).
     Bounded above by 1; values near 1 mean the critic explains the returns well, 0 means no better than mean.

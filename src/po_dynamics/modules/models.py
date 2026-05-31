@@ -116,7 +116,10 @@ def build_features_module(
             mlp_kwargs["norm_kwargs"] = norm_kwargs
         pre_feature_layers.append(MLP(**mlp_kwargs))
         if use_layernorm:
-            # Normalize the feature trunk output too, so the features activation sees a unit-variance input.
+            # Apply LayerNorm after the final hidden Linear too -- TorchRL's MLP only
+            # inserts norm before each activation, which leaves the last Linear's output
+            # un-normalized. This extra LN puts a LayerNorm after every hidden Linear,
+            # matching the Pyatko et al. recipe.
             pre_feature_layers.append(
                 nn.LayerNorm(layer_size, elementwise_affine=layer_norm_learnable, device=device)
             )

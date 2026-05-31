@@ -87,6 +87,9 @@ optim:
       lr: ${optim.kwargs.lr}
       betas: ${optim.kwargs.betas}
     anneal_linearly: ${optim.anneal_linearly}
+    # Per-critic epoch count. Defaults to the shared value so behavior is unchanged.
+    # G4 overrides this to fewer epochs than the actor to slow the critic and limit overfitting.
+    num_epochs: ${optim.num_epochs}
 
 target_estimator_kwargs:
   # The parameters for the target value estimator and advantage estimator.

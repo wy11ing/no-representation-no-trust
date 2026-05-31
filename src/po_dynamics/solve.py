@@ -134,6 +134,13 @@ def main(config: DictConfig) -> None:
     target_estimator_actor = GAE(**config.target_estimator_kwargs.actor, value_network=None)
     target_estimator_actor.set_keys(value_target="value_target_actor", advantage="advantage_actor")
     logger.debug(f"Actor target module: {target_estimator_actor}")
+    # Reference pure-MC estimator (lmbda=1.0). Not used by any loss; produces
+    # advantage_mc / value_target_mc keys for the GAE-vs-MC diagnostic metrics.
+    target_estimator_mc = GAE(
+        gamma=config.target_estimator_kwargs.gamma, lmbda=1.0, value_network=None
+    )
+    target_estimator_mc.set_keys(value_target="value_target_mc", advantage="advantage_mc")
+    logger.debug(f"MC target module: {target_estimator_mc}")
 
     # Losses
     # Policy Loss
@@ -309,6 +316,7 @@ def main(config: DictConfig) -> None:
 
             target_estimator_critic(batches)
             target_estimator_actor(batches)
+            target_estimator_mc(batches)
             timers["targets_batch"] = time.time() - timers["targets_batch"]
 
         # Flattens the batch dimensions (num_envs, num_frames) -> (num_envs * num_frames).
@@ -361,6 +369,7 @@ def main(config: DictConfig) -> None:
                         **metrics.compute_policy_diversity(data, policy_module),
                         **metrics.compute_value_diversity(data),
                         **metrics.compute_explained_variance(data),
+                        **metrics.compute_advantage_stats(data),
                     },
                     "start/",
                 )
